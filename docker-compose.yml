@@ -11,6 +11,9 @@ services:
       PORT: "3000"
       HOST: "0.0.0.0"
       DATA_FILE: /app/data/state.json
+      # 演示用：控台「弱网/接班验证工具」可模拟数据文件写入故障与恢复。
+      # 故障接口默认开放；如需关闭请设为 "0"（或 DISABLE_FAULT_INJECTION=1）。
+      ENABLE_FAULT_INJECTION: "1"
     volumes:
       - subtitle-data:/app/data
     restart: unless-stopped

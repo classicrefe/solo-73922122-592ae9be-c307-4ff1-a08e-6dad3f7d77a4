@@ -26,6 +26,10 @@ const el = {
   btnTakeover: document.getElementById('btnTakeover'),
   lineList: document.getElementById('lineList'),
   loseAck: document.getElementById('optLoseAck'),
+  optWriteFault: document.getElementById('optWriteFault'),
+  btnRecoverWrites: document.getElementById('btnRecoverWrites'),
+  storageBanner: document.getElementById('storageBanner'),
+  storageBannerText: document.getElementById('storageBannerText'),
   btnDelay: document.getElementById('btnDelayNext'),
   btnResend: document.getElementById('btnResend'),
   result: document.getElementById('resultBox'),
@@ -42,6 +46,30 @@ document.title = `字幕控台 ${me}`;
 let state = null;
 /** 最近一条“逻辑指令”的完整报文（含同一 commandId 与发出时的 epoch），重发必须原样使用 */
 let lastInstruction = null;
+/**
+ * 最近一次尝试是否“因落盘失败而未生效”。
+ * 这种指令号没有首次结果，服务端未占用它；恢复写入后重试时只保留 commandId，
+ * 任期/当班按重试时的最新状态重新携带。
+ */
+let lastUnsavedFault = false;
+
+// ---------- 存储健康 ----------
+
+function renderStorage(storage) {
+  if (!el.storageBanner) return;
+  const bad = storage && storage.writeOk === false;
+  el.storageBanner.hidden = !bad;
+  if (el.optWriteFault) {
+    // 故障注入开启时勾选；真实磁盘故障不一定能反映到 checkbox，故不反向强改勾选。
+    if (storage?.faultInjection) el.optWriteFault.checked = true;
+    else if (!bad) el.optWriteFault.checked = false;
+  }
+  if (bad && el.storageBannerText) {
+    const code = storage.lastError?.code ? `（${storage.lastError.code}）` : '';
+    el.storageBannerText.textContent =
+      `新的切句 / 选句无法保存${code}，控台会提示“本次未生效”，投影保持原句；写入恢复后可用原指令号重试。`;
+  }
+}
 
 // ---------- 渲染 ----------
 
@@ -109,9 +137,31 @@ function showResult(kind, html) {
   el.result.innerHTML = html;
 }
 
+function isPersistFailure(result) {
+  return result?.status === 503 || result?.body?.code === 'PERSIST_FAILED';
+}
+
+function describePersistFailure(result) {
+  const b = result.body || {};
+  const pos = Number.isInteger(b.currentIndex) ? `第 ${b.currentIndex + 1} 句` : '原句';
+  return `
+    <div class="title">🧱 写入失败 · 本次未生效 <span class="tag-fault">未生效 · 可原号重试</span></div>
+    <div>${escapeHtml(b.message || '数据文件写不进去，本次操作没有保存。')}</div>
+    <div style="margin-top:5px">投影仍停在<b>${pos}</b>，没有换句；服务端位置 / 回执均未前进。</div>
+    <div style="margin-top:5px">恢复写入后，直接点 <b>「🔁 重发上一条指令（同指令号）」</b>；指令号 <code>${escapeHtml(shortId(b.commandId || lastInstruction?.commandId))}</code> 仍是原号，服务端会按<b>重试时的当班控台与任期</b>重新校验处理。</div>
+    <div style="margin-top:5px">HTTP ${result.status || 503} · <code>PERSIST_FAILED</code>${b.causeCode ? ` · <code>${escapeHtml(b.causeCode)}</code>` : ''}</div>
+  `;
+}
+
 function describeResult(result, opts = {}) {
   const b = result.body || {};
   const replay = result.replay || opts.resendReplay;
+
+  // 落盘失败的优先级最高：绝不能显示“成功”，也不能说回执已保存。
+  if (!result.ok && isPersistFailure(result)) {
+    return describePersistFailure(result);
+  }
+
   const tags = [
     opts.lostAck ? '<span class="tag-lost">模拟回执丢失</span>' : '',
     replay ? '<span class="tag-replay">幂等重放 · 原结果</span>' : '',
@@ -136,11 +186,33 @@ function describeResult(result, opts = {}) {
   `;
 }
 
+function updateRetryCue() {
+  if (!el.btnResend) return;
+  el.btnResend.classList.toggle('pulse-fault', !!lastUnsavedFault);
+  el.btnResend.textContent = lastUnsavedFault
+    ? '🔁 写入已恢复？点此用【原指令号】重试本次未生效操作'
+    : '🔁 重发上一条指令（同指令号）';
+}
+
 function showOutcome({ result, error, lostAck = false, resend = false }) {
+  const errResult = error?.result || null;
+  const persistFault = !!(result && !result.ok && isPersistFailure(result)) || isPersistFailure(errResult);
+
+  if (persistFault) {
+    // 明确未落盘、未占号：允许“按当前任期 + 原指令号”重试。
+    lastUnsavedFault = true;
+    updateRetryCue();
+  } else if (result?.ok || (errResult && !isPersistFailure(errResult))) {
+    // 拿到任何确定性结果（成功 / 4xx / 409 回执）后，特殊重试提示结束。
+    // 注意：409 回执已保存，仍走“原样同号重放”。
+    lastUnsavedFault = false;
+    updateRetryCue();
+  }
+
   if (result) {
     showResult(result.ok ? 'good' : 'bad', describeResult(result, { lostAck, resendReplay: resend && result.replay }));
-  } else if (error?.result) {
-    showResult('bad', describeResult(error.result, { lostAck }));
+  } else if (errResult) {
+    showResult('bad', describeResult(errResult, { lostAck }));
   } else {
     showResult(
       'bad',
@@ -185,6 +257,11 @@ async function sendWithNetworkRetry(body) {
 async function postCommand(body, { simulateLostAck = false, resend = false } = {}) {
   lastInstruction = body;
   el.btnResend.disabled = false;
+  if (!resend) {
+    // 一条全新逻辑指令：清除上一轮“未落盘可重试”的特殊提示。
+    lastUnsavedFault = false;
+    updateRetryCue();
+  }
 
   if (simulateLostAck) {
     showResult(
@@ -272,8 +349,67 @@ el.btnResend.addEventListener('click', () => {
     showResult('', '<div class="title">还没有可重发的指令</div><div>先执行一次切句 / 重播，再来重发。</div>');
     return;
   }
-  // 关键：原样重发，commandId 与 epoch 都不变。
-  postCommand(lastInstruction, { resend: true });
+
+  let body = lastInstruction;
+  if (lastUnsavedFault) {
+    // 上一次明确落盘失败、服务端没有保存任何结果：
+    // 保留原 commandId 与动作/选句，但按“重试时”的最新任期重新携带 epoch，
+    // 当班/任期围栏由服务端按当前状态判定。
+    body = {
+      ...lastInstruction,
+      epoch: Number.isInteger(state?.epoch) ? state.epoch : lastInstruction.epoch,
+    };
+    lastInstruction = body;
+    showResult(
+      '',
+      `<div class="title">🔁 正在用原指令号重试…</div>
+       <div>指令号 <code>${escapeHtml(shortId(body.commandId))}</code> 不变；已按当前任期 epoch=<b>${body.epoch}</b> 重新提交。</div>`,
+    );
+  }
+  // 已保存结果的重发：原样重发，commandId 与 epoch 都不变（服务端优先回放原回执）。
+  postCommand(body, { resend: true });
+});
+
+// ---------- 写入故障开关（演示 / 自测） ----------
+
+async function setWriteFault(enabled) {
+  try {
+    const r = await api('/api/test/write-fault', { method: 'POST', body: { enabled } });
+    renderStorage(r.body);
+    return true;
+  } catch (err) {
+    if (err?.result?.status === 404) {
+      if (el.optWriteFault) {
+        el.optWriteFault.checked = false;
+        el.optWriteFault.disabled = true;
+        el.optWriteFault.title = '服务端已关闭故障注入接口（ENABLE_FAULT_INJECTION=0）';
+      }
+      showResult(
+        'bad',
+        '<div class="title">故障注入接口已被服务端关闭</div><div>服务端设置了 <code>ENABLE_FAULT_INJECTION=0</code> / <code>DISABLE_FAULT_INJECTION=1</code>。真实场景可直接把数据目录/文件改为只读来复现写入失败，恢复写权限后用原指令号重试。</div>',
+      );
+    } else {
+      // 其他错误：回退勾选状态，避免界面与服务端不一致。
+      if (el.optWriteFault) el.optWriteFault.checked = !enabled;
+      showOutcome({ error: err });
+    }
+    return false;
+  }
+}
+
+el.optWriteFault?.addEventListener('change', () => {
+  setWriteFault(el.optWriteFault.checked);
+});
+
+el.btnRecoverWrites?.addEventListener('click', async () => {
+  if (el.optWriteFault) el.optWriteFault.checked = false;
+  const ok = await setWriteFault(false);
+  if (ok) {
+    showResult(
+      '',
+      '<div class="title">✅ 已请求恢复写入</div><div>服务端会立即试写一次；若磁盘/权限已恢复，横幅消失。现在可点「🔁 用原指令号重试」。</div>',
+    );
+  }
 });
 
 el.btnTakeover.addEventListener('click', async () => {
@@ -286,7 +422,17 @@ el.btnTakeover.addEventListener('click', async () => {
        <div>${escapeHtml(r.body.message)} 当前仍是第 ${r.body.currentIndex + 1} 句，投影字幕未改变。</div>`,
     );
   } catch (err) {
-    showOutcome({ error: err });
+    const er = err?.result;
+    if (er && isPersistFailure(er)) {
+      showResult(
+        'bad',
+        `<div class="title">🧱 写入失败 · 接班未生效</div>
+         <div>${escapeHtml(er.body?.message || '数据文件写不进去，新任期未能保存。')}</div>
+         <div style="margin-top:5px">当前当班与任期保持不变；请在存储恢复后重新点「申请接班」。</div>`,
+      );
+    } else {
+      showOutcome({ error: err });
+    }
   } finally {
     render();
   }
@@ -350,6 +496,7 @@ async function boot() {
   try {
     state = await api('/api/state').then((r) => r.body);
     render();
+    renderStorage(state.storage);
   } catch (err) {
     setConn('closed');
     showResult('bad', `<div class="title">无法加载状态</div><div>${escapeHtml(err.message)}</div>`);
@@ -369,11 +516,14 @@ async function boot() {
     onSnapshot: (s) => {
       state = s;
       render();
+      renderStorage(s.storage);
     },
     onState: (s) => {
       state = s;
       render();
+      renderStorage(s.storage);
     },
+    onStorage: renderStorage,
     onAudit: prependAudit,
   });
 }

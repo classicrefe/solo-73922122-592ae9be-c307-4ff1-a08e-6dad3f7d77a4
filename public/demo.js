@@ -49,6 +49,7 @@ connectEvents({
   onSnapshot: (d) => relay('snapshot', d),
   onState: (d) => relay('state', d),
   onAudit: (d) => relay('audit', d),
+  onStorage: (d) => relay('storage', d),
   onStatus: (d) => relay('status', d),
 });
 

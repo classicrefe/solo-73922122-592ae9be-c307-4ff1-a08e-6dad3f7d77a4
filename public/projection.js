@@ -17,6 +17,13 @@ const connState = $('connState');
 const connText = $('connText');
 const staleLabel = $('staleLabel');
 const staleCount = $('staleCount');
+const storageWarn = $('storageWarn');
+
+function renderStorage(storage) {
+  if (!storageWarn) return;
+  const bad = storage && storage.writeOk === false;
+  storageWarn.hidden = !bad;
+}
 
 // 版本围栏：只接受 revision 单调不减的状态（reset 也保持 revision 继续递增）。
 const guard = createRevisionGuard(0);
@@ -45,6 +52,7 @@ function renderState(state) {
   }
 
   revLabel.textContent = String(state.revision);
+  renderStorage(state.storage);
 
   const line = state.current;
   if (!line) {
@@ -90,8 +98,15 @@ function startStream() {
         hasOpenedBefore = true;
       }
     },
-    onSnapshot: renderState,
-    onState: renderState,
+    onSnapshot: (s) => {
+      renderStorage(s?.storage);
+      renderState(s);
+    },
+    onState: (s) => {
+      renderStorage(s?.storage);
+      renderState(s);
+    },
+    onStorage: renderStorage,
   });
 }
 

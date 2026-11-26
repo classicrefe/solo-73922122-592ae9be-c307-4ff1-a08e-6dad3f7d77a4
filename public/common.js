@@ -70,6 +70,7 @@ export function connectEvents(handlers = {}) {
       if (msg.kind === 'snapshot') handlers.onSnapshot?.(msg.data);
       else if (msg.kind === 'state') handlers.onState?.(msg.data);
       else if (msg.kind === 'audit') handlers.onAudit?.(msg.data);
+      else if (msg.kind === 'storage') handlers.onStorage?.(msg.data);
       else if (msg.kind === 'status') handlers.onStatus?.(msg.data);
     });
     handlers.onStatus?.('relay');
@@ -95,6 +96,13 @@ export function connectEvents(handlers = {}) {
   es.addEventListener('audit', (e) => {
     try {
       handlers.onAudit?.(JSON.parse(e.data));
+    } catch {
+      /* ignore */
+    }
+  });
+  es.addEventListener('storage', (e) => {
+    try {
+      handlers.onStorage?.(JSON.parse(e.data));
     } catch {
       /* ignore */
     }

@@ -20,6 +20,15 @@
     </nav>
   </header>
 
+  <div class="storage-banner" id="storageBanner" role="alert" hidden>
+    <span class="sb-icon">🧱</span>
+    <div>
+      <b>数据文件写入失败 · 当前操作不会上屏</b>
+      <span id="storageBannerText">新的切句 / 选句无法保存，控台会提示“本次未生效”，投影保持原句；写入恢复后可用原指令号重试。</span>
+    </div>
+    <button class="btn small" id="btnRecoverWrites" type="button">✅ 恢复写入</button>
+  </div>
+
   <main class="wrap">
     <div class="console-grid">
       <!-- 左列：操作 -->
@@ -64,6 +73,10 @@
           <label class="opt">
             <input type="checkbox" id="optLoseAck" />
             <span>让<b>下一条指令</b>模拟“回执丢失”：忽略第一次响应，700ms 后用同一指令号重发</span>
+          </label>
+          <label class="opt danger">
+            <input type="checkbox" id="optWriteFault" />
+            <span>🧱 模拟<b>数据文件写入故障</b>：开启后切句 / 选句无法保存，控台提示“本次未生效”，投影不换句；取消勾选即恢复写入</span>
           </label>
           <div class="demo-actions">
             <button class="btn ghost" id="btnDelayNext" type="button">⏱ 准备 3 秒后发送的「下一句」</button>

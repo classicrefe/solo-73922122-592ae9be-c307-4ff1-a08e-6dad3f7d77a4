@@ -10,6 +10,8 @@
 
 import { EventEmitter } from 'node:events';
 import {
+  accessSync,
+  constants as FS_CONSTANTS,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -117,6 +119,47 @@ export class Store extends EventEmitter {
     this.outcomes = new Map(); // commandId -> { status, body }
     this.audit = [];
     this.saveChain = Promise.resolve();
+
+    // 存储健康状态：只有最近一次落盘成功才视为可写。
+    this.storageWriteOk = true;
+    this.lastWriteError = null;
+    // 写入故障注入（演示 / 自测“数据文件写不进去 + 恢复”）。
+    // 支持若干同义环境变量：持续失败用 *_FAULT/FAIL_WRITES=1，前 N 次失败用 FAIL_NEXT_WRITES=N。
+    const forcedEnv = [
+      'STORE_FORCE_WRITE_FAULT',
+      'FORCE_WRITE_FAULT',
+      'FAIL_WRITES',
+      'FAIL_WRITE',
+      'PERSIST_FAIL',
+      'PERSIST_FAILED',
+      'PERSIST_FAILURE',
+      'PERSIST_WRITE_FAIL',
+      'FORCE_PERSIST_ERROR',
+      'WRITE_FAULT',
+      'WRITE_FAIL',
+      'WRITE_ERROR',
+      'FAIL_SAVE',
+      'SAVE_FAIL',
+      'SAVE_FAILED',
+      'DISK_FAIL',
+      'DISK_WRITE_FAIL',
+      'STORAGE_FAIL',
+      'STORE_WRITE_ERROR',
+      'DATA_FILE_FAIL',
+      'DATA_FILE_READONLY',
+      'READ_ONLY_FS',
+      'READONLY_FS',
+    ].map((k) => process.env[k]).find((v) => v === '1' || v === 'true') || '';
+    this.writeFaultForced = Boolean(forcedEnv);
+    const nextEnv =
+      process.env.STORE_FAIL_NEXT_WRITES ||
+      process.env.FAIL_NEXT_WRITES ||
+      process.env.FAIL_WRITE_COUNT ||
+      process.env.FAIL_NEXT ||
+      '';
+    this.failWritesRemaining = Math.max(0, Number(nextEnv) || 0);
+    this.writeAttempts = 0;
+
     this.state = this.#load();
   }
 
@@ -149,7 +192,10 @@ export class Store extends EventEmitter {
     }
   }
 
-  // ---------- 持久化（best-effort，原子替换） ----------
+  // ---------- 持久化（状态 + 回执同一文件，原子替换） ----------
+  //
+  // 关键契约：persistNow 必须让写入错误抛出。指令路径依赖它实现
+  // “先把上屏位置和指令回执一起落盘，成功后才提交内存 / 广播投影 / 确认控台”。
 
   persist() {
     if (!this.dataFile) return;
@@ -158,28 +204,100 @@ export class Store extends EventEmitter {
     });
   }
 
-  persistNow() {
-    if (!this.dataFile) return;
+  /**
+   * 原子写入完整快照（state + outcomes）。失败时抛异常，由调用方决定语义。
+   * 可传入候选 state/outcomes，用于“先写候选、成功后再提交内存”的事务。
+   */
+  persistNow({ state = this.state, outcomes = this.outcomes } = {}) {
+    if (!this.dataFile) return { skipped: true };
+    this.writeAttempts += 1;
+
+    // 故障注入：模拟“数据文件写不进去”。
+    if (this.writeFaultForced || this.failWritesRemaining > 0) {
+      if (this.failWritesRemaining > 0) this.failWritesRemaining -= 1;
+      const err = new Error('模拟数据文件写入失败（故障注入已开启）');
+      err.code = 'EIO';
+      err.injected = true;
+      this.#noteWriteFailure(err);
+      throw err;
+    }
+
     try {
       mkdirSync(dirname(this.dataFile), { recursive: true });
+      // 原子 rename 只依赖目录写权限；但数据文件若被显式设为只读（如 chmod 444），
+      // 对运维与测试而言就是“数据文件写不进去”，这里提前按不可写处理。
+      if (existsSync(this.dataFile)) {
+        accessSync(this.dataFile, FS_CONSTANTS.W_OK);
+      }
       const payload = {
-        state: this.state,
-        outcomes: Object.fromEntries(this.outcomes),
+        state,
+        outcomes: Object.fromEntries(outcomes),
         savedAt: new Date().toISOString(),
       };
       const tmp = `${this.dataFile}.tmp`;
       writeFileSync(tmp, JSON.stringify(payload));
       renameSync(tmp, this.dataFile);
+      this.#noteWriteSuccess();
+      return { ok: true };
     } catch (err) {
       this.logger?.warn?.(`[store] 同步持久化失败: ${err.message}`);
+      this.#noteWriteFailure(err);
+      throw err;
     }
+  }
+
+  #noteWriteFailure(err) {
+    const wasHealthy = this.storageWriteOk;
+    this.storageWriteOk = false;
+    this.lastWriteError = {
+      code: err?.code || 'WRITE_ERROR',
+      message: err?.message || String(err),
+      at: new Date().toISOString(),
+    };
+    if (wasHealthy) this.emit('storage', this.storageStatus());
+  }
+
+  #noteWriteSuccess() {
+    const wasUnhealthy = !this.storageWriteOk;
+    this.storageWriteOk = true;
+    this.lastWriteError = null;
+    if (wasUnhealthy) this.emit('storage', this.storageStatus());
+  }
+
+  storageStatus() {
+    return {
+      writeOk: this.storageWriteOk,
+      faultInjection: this.writeFaultForced || this.failWritesRemaining > 0,
+      failWritesRemaining: this.failWritesRemaining,
+      ...(this.lastWriteError ? { lastError: this.lastWriteError } : {}),
+    };
+  }
+
+  /** 演示 / 自测用：开关写入故障；关闭时立即尝试一次真实落盘以探测是否恢复。 */
+  setWriteFault({ enabled, failNext } = {}) {
+    if (typeof enabled === 'boolean') this.writeFaultForced = enabled;
+    if (Number.isInteger(failNext) && failNext >= 0) {
+      this.failWritesRemaining = failNext;
+      if (failNext > 0) this.writeFaultForced = false;
+    }
+    if (this.writeFaultForced || this.failWritesRemaining > 0) {
+      this.storageWriteOk = false;
+      this.emit('storage', this.storageStatus());
+    } else if (this.dataFile) {
+      try {
+        this.persistNow();
+      } catch {
+        /* storage 状态已在 persistNow 内记录 */
+      }
+    }
+    return this.storageStatus();
   }
 
   // ---------- 对外状态 ----------
 
-  currentLine() {
-    const i = this.state.currentIndex;
-    return i >= 0 && i < this.state.script.length ? this.state.script[i] : null;
+  currentLine(state = this.state) {
+    const i = state.currentIndex;
+    return i >= 0 && i < state.script.length ? state.script[i] : null;
   }
 
   publicState() {
@@ -192,6 +310,7 @@ export class Store extends EventEmitter {
       current: this.currentLine(),
       total: this.state.script.length,
       script: this.state.script.map((line, index) => ({ ...line, index })),
+      storage: this.storageStatus(),
       serverTime: Date.now(),
     };
   }
@@ -212,11 +331,6 @@ export class Store extends EventEmitter {
     return item;
   }
 
-  #changed() {
-    this.persist();
-    this.emit('change', this.publicState());
-  }
-
   // ---------- 台词本 ----------
 
   replaceScript(input) {
@@ -224,18 +338,35 @@ export class Store extends EventEmitter {
     if (result.error) {
       return { status: 400, body: { ok: false, code: 'INVALID_SCRIPT', message: result.error } };
     }
-    this.state.script = result.lines.map((line) => ({
-      id: `L${++this.state.lineSeq}`,
-      ...line,
-    }));
-    this.state.currentIndex = 0;
-    this.state.revision += 1;
-    this.state.cueNonce += 1;
+
+    // 先在副本上规划，落盘成功后才提交 / 广播。
+    const next = clone(this.state);
+    next.script = result.lines.map((line) => ({ id: `L${++next.lineSeq}`, ...line }));
+    next.currentIndex = 0;
+    next.revision += 1;
+    next.cueNonce += 1;
+
+    try {
+      this.persistNow({ state: next, outcomes: this.outcomes });
+    } catch (err) {
+      return {
+        status: 503,
+        body: {
+          ok: false,
+          code: 'PERSIST_FAILED',
+          retryable: true,
+          persisted: false,
+          message: `数据文件写入失败（${err.code || 'WRITE_ERROR'}），台词本更新未生效：${err.message}`,
+        },
+      };
+    }
+
+    this.state = next;
     this.addAudit({
       kind: 'script',
       message: `台词本已录入/更新，共 ${this.state.script.length} 句，两控台与投影共用`,
     });
-    this.#changed();
+    this.emit('change', this.publicState());
     return { status: 200, body: { ok: true, ...this.publicState() } };
   }
 
@@ -250,46 +381,160 @@ export class Store extends EventEmitter {
       };
     }
 
-    const beforeIndex = this.state.currentIndex;
-    let changed = false;
-    if (this.state.activeConsole !== consoleId) {
-      const previous = this.state.activeConsole;
-      this.state.activeConsole = consoleId;
-      this.state.epoch += 1; // 单调递增的围栏任期
-      changed = true;
-      this.addAudit({
-        kind: 'takeover',
-        consoleId,
-        epoch: this.state.epoch,
-        currentIndex: beforeIndex,
-        message:
-          `控台 ${consoleId} 接班（任期 epoch=${this.state.epoch}），` +
-          `当前字幕保留在第 ${beforeIndex + 1} 句；${previous ? `原控台 ${previous} ` : ''}未生效指令作废`,
-      });
+    // 同一控台重复接班：无状态变化，直接返回（旧实现也不触发落盘/广播）。
+    if (this.state.activeConsole === consoleId) {
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          changed: false,
+          consoleId,
+          activeConsole: this.state.activeConsole,
+          epoch: this.state.epoch,
+          revision: this.state.revision,
+          currentIndex: this.state.currentIndex,
+          current: this.currentLine(),
+          message: '该控台已是当班控台。',
+        },
+      };
     }
 
-    if (changed) {
-      this.state.revision += 1;
-      this.#changed();
+    // 在副本上完成接班（只改 activeConsole/epoch/revision，绝不动 currentIndex），
+    // 落盘成功后才提交 / 广播，避免重启后任期丢失。
+    const next = clone(this.state);
+    const beforeIndex = next.currentIndex;
+    const previous = next.activeConsole;
+    next.activeConsole = consoleId;
+    next.epoch += 1; // 单调递增的围栏任期
+    next.revision += 1;
+
+    try {
+      this.persistNow({ state: next, outcomes: this.outcomes });
+    } catch (err) {
+      return {
+        status: 503,
+        body: {
+          ok: false,
+          code: 'PERSIST_FAILED',
+          retryable: true,
+          persisted: false,
+          message: `数据文件写入失败（${err.code || 'WRITE_ERROR'}），接班未生效：${err.message}`,
+          activeConsole: this.state.activeConsole,
+          epoch: this.state.epoch,
+        },
+      };
     }
+
+    this.state = next;
+    this.addAudit({
+      kind: 'takeover',
+      consoleId,
+      epoch: this.state.epoch,
+      currentIndex: beforeIndex,
+      message:
+        `控台 ${consoleId} 接班（任期 epoch=${this.state.epoch}），` +
+        `当前字幕保留在第 ${beforeIndex + 1} 句；${previous ? `原控台 ${previous} ` : ''}未生效指令作废`,
+    });
+    this.emit('change', this.publicState());
 
     return {
       status: 200,
       body: {
         ok: true,
-        changed,
+        changed: true,
         consoleId,
         activeConsole: this.state.activeConsole,
         epoch: this.state.epoch,
         revision: this.state.revision,
         currentIndex: this.state.currentIndex,
         current: this.currentLine(),
-        message: changed ? '接班成功，当前字幕保持不变。' : '该控台已是当班控台。',
+        message: '接班成功，当前字幕保持不变。',
       },
     };
   }
 
-  // ---------- 指令（幂等 + 围栏） ----------
+  // ---------- 指令（幂等 + 围栏 + 先存后播） ----------
+
+  /**
+   * 指令收尾事务：把“候选状态（上屏位置等）+ 本指令回执”放进同一快照原子落盘。
+   * - 落盘成功后才提交内存、写审计、广播 change（投影此时才换句）；
+   * - 生效指令若落盘失败：返回 503 PERSIST_FAILED，不提交状态、不绑定指令号、
+   *   不广播 —— 投影留在原句，之后可用同一 commandId 按当时当班/任期重新处理；
+   * - 4xx/409 拒绝回执不落盘失败时仍返回原拒绝结果，并保留在内存 outcomes 中，
+   *   后续任意一次成功落盘会把它一并持久化。
+   */
+  #finishCommand({ commandId, status, body, nextState = null, auditEntry = null }) {
+    const candidateOutcomes = new Map(this.outcomes);
+    if (commandId) {
+      candidateOutcomes.set(commandId, { status, body: clone(body) });
+      // 沿用现有保留规则：最多 MAX_OUTCOMES 条，FIFO 淘汰最旧记录。
+      while (candidateOutcomes.size > MAX_OUTCOMES) {
+        candidateOutcomes.delete(candidateOutcomes.keys().next().value);
+      }
+    }
+
+    let writeError = null;
+    if (this.dataFile) {
+      try {
+        this.persistNow({
+          state: nextState ?? this.state,
+          outcomes: candidateOutcomes,
+        });
+      } catch (err) {
+        writeError = err;
+      }
+    }
+
+    if (writeError && status < 400) {
+      // 生效指令未能保存 => 对演出而言“本次未生效”。
+      // 关键：不替换 this.state、不写入 this.outcomes、不发 change。
+      const failBody = {
+        ok: false,
+        code: 'PERSIST_FAILED',
+        retryable: true,
+        effective: false,
+        persisted: false,
+        didNotApply: true,
+        commandId: commandId ?? null,
+        action: body.action,
+        verb: body.verb,
+        message:
+          `数据文件写入失败（${writeError.code || 'WRITE_ERROR'}），` +
+          `本次「${body.verb || body.action || '指令'}」未生效，投影仍停在第 ${this.state.currentIndex + 1} 句；` +
+          '写入恢复后可直接用原指令号重试。',
+        causeCode: writeError.code || undefined,
+        // 明确告诉控台：服务端权威位置仍是落盘的旧位置。
+        currentIndex: this.state.currentIndex,
+        current: this.currentLine(),
+        revision: this.state.revision,
+        cueNonce: this.state.cueNonce,
+        epoch: this.state.epoch,
+        activeConsole: this.state.activeConsole,
+      };
+      this.addAudit({
+        kind: 'persist-error',
+        commandId,
+        consoleId: body.consoleId,
+        code: 'PERSIST_FAILED',
+        message: `写入失败：指令 ${shortId(commandId)} 本次未生效，位置保持第 ${this.state.currentIndex + 1} 句，未保存回执`,
+      });
+      return { status: 503, body: failBody, replay: false, persistFailed: true };
+    }
+
+    // 落盘成功（或纯内存模式 / 拒绝回执）=> 提交内存。
+    const previousRevision = this.state.revision;
+    if (nextState) this.state = nextState;
+    if (commandId) this.outcomes = candidateOutcomes;
+
+    if (auditEntry) this.addAudit(auditEntry);
+
+    // 只有权威 revision 前进（真正切句/重播）才广播 state；边界 no-op 不广播，
+    // 与旧实现 “advanced 才 #changed” 的行为保持一致。
+    const stateChanged = !!nextState && nextState.revision !== previousRevision;
+    if (stateChanged) this.emit('change', this.publicState());
+
+    return { status, body, replay: false };
+  }
 
   dispatchCommand(raw = {}) {
     const commandId = normalizeCommandId(
@@ -297,6 +542,7 @@ export class Store extends EventEmitter {
     );
 
     // 1) 同一指令号：无条件返回首次处理结果（成功或作废失败都一样）。
+    //    能进 outcomes 的都是“已保存/已确认”的回执；落盘失败的指令不会占号。
     if (commandId && this.outcomes.has(commandId)) {
       const original = this.outcomes.get(commandId);
       this.addAudit({
@@ -309,132 +555,117 @@ export class Store extends EventEmitter {
       return { status: original.status, body: clone(original.body), replay: true };
     }
 
-    const settle = (status, body) => {
-      if (commandId) {
-        this.outcomes.set(commandId, { status, body: clone(body) });
-        if (this.outcomes.size > MAX_OUTCOMES) {
-          const oldest = this.outcomes.keys().next().value;
-          this.outcomes.delete(oldest);
-        }
-        this.persist();
-      }
-      return { status, body, replay: false };
+    const reject = (status, code, message, extra = {}, auditEntry = null) => {
+      const body = {
+        ok: false,
+        code,
+        message,
+        ...(commandId ? { commandId } : {}),
+        ...extra,
+      };
+      return this.#finishCommand({ commandId, status, body, auditEntry });
     };
 
     const consoleId = normalizeConsoleId(raw.console ?? raw.consoleId ?? raw.who);
     if (!consoleId) {
-      const body = { ok: false, code: 'INVALID_CONSOLE', message: '缺少有效的控台编号（console=A|B）。' };
-      return settle(400, body);
+      return reject(400, 'INVALID_CONSOLE', '缺少有效的控台编号（console=A|B）。');
     }
 
     const action = String(raw.action ?? raw.type ?? raw.cmd ?? '').toLowerCase();
     const allowed = ['next', 'prev', 'previous', 'goto', 'replay'];
     if (!allowed.includes(action)) {
-      const body = {
-        ok: false,
-        code: 'INVALID_ACTION',
-        message: '未知指令，action 应为 next / prev / goto(replay)。',
-      };
-      return settle(400, body);
+      return reject(400, 'INVALID_ACTION', '未知指令，action 应为 next / prev / goto(replay)。');
     }
 
     let targetIndex = null;
     if (action === 'goto' || action === 'replay') {
       targetIndex = Number(raw.index ?? raw.line ?? raw.at);
       if (!Number.isInteger(targetIndex) || targetIndex < 0 || targetIndex >= this.state.script.length) {
-        const body = {
-          ok: false,
-          code: 'INVALID_INDEX',
-          message: `选句序号无效，应为 0..${this.state.script.length - 1} 的整数。`,
-        };
-        return settle(400, body);
+        return reject(
+          400,
+          'INVALID_INDEX',
+          `选句序号无效，应为 0..${this.state.script.length - 1} 的整数。`,
+        );
       }
     }
 
     // 2) 当班校验：非当班控台的新指令一律作废并记录原结果。
     if (this.state.activeConsole !== consoleId) {
       const body = {
-        ok: false,
         voided: true,
         code: 'NOT_ON_DUTY',
         message: `控台 ${consoleId} 已不在当班（当前当班：${this.state.activeConsole}），该指令未生效并已作废；重发也不会执行。`,
-        commandId,
         activeConsole: this.state.activeConsole,
         currentEpoch: this.state.epoch,
         currentIndex: this.state.currentIndex,
       };
-      this.addAudit({
+      return reject(409, body.code, body.message, body, {
         kind: 'void',
         commandId,
         consoleId,
         code: body.code,
         message: `作废 ${consoleId} 台指令 ${shortId(commandId)}：非当班控台`,
       });
-      return settle(409, body);
     }
 
     // 3) 任期围栏：携带的 epoch 落后于当前任期 => 旧指令永久作废
     //    （哪怕该控台后来再次接班，当前 epoch 只会更大）。
     const epoch = normalizeEpoch(raw.epoch ?? raw.term ?? raw.fencingToken);
     if (Number.isNaN(epoch)) {
-      const body = { ok: false, code: 'INVALID_EPOCH', message: 'epoch 必须是非负整数。' };
-      return settle(400, body);
+      return reject(400, 'INVALID_EPOCH', 'epoch 必须是非负整数。');
     }
     if (epoch !== null && epoch < this.state.epoch) {
-      const body = {
-        ok: false,
+      const extra = {
         voided: true,
         code: 'STALE_EPOCH',
-        message:
-          `指令来自旧任期 epoch=${epoch}，当前任期 epoch=${this.state.epoch}；` +
-          '这是交班时未生效的旧指令，已永久作废，即使原控台再次接班也不能执行。',
-        commandId,
         issuedEpoch: epoch,
         currentEpoch: this.state.epoch,
         currentIndex: this.state.currentIndex,
+        message:
+          `指令来自旧任期 epoch=${epoch}，当前任期 epoch=${this.state.epoch}；` +
+          '这是交班时未生效的旧指令，已永久作废，即使原控台再次接班也不能执行。',
       };
-      this.addAudit({
+      return reject(409, extra.code, extra.message, extra, {
         kind: 'void',
         commandId,
         consoleId,
-        code: body.code,
+        code: extra.code,
         epoch,
         message: `作废 ${consoleId} 台旧任期指令 ${shortId(commandId)}：epoch ${epoch} < ${this.state.epoch}`,
       });
-      return settle(409, body);
     }
 
-    // 4) 真正执行，且只执行这一次。
-    const s = this.state;
-    const previousIndex = s.currentIndex;
+    // 4) 在状态副本上规划真正的效果；落盘成功后副本才成为权威状态。
+    const next = clone(this.state);
+    const previousIndex = next.currentIndex;
     let advanced = false;
     let atEnd = false;
     let replayed = false;
 
     if (action === 'next') {
-      if (s.currentIndex < s.script.length - 1) {
-        s.currentIndex += 1;
+      if (next.currentIndex < next.script.length - 1) {
+        next.currentIndex += 1;
         advanced = true;
       } else {
         atEnd = true;
       }
     } else if (action === 'prev' || action === 'previous') {
-      if (s.currentIndex > 0) {
-        s.currentIndex -= 1;
+      if (next.currentIndex > 0) {
+        next.currentIndex -= 1;
         advanced = true;
       } else {
         atEnd = true; // 已在第一句
       }
     } else {
       // goto / replay：允许点同一句“重播”，通过 cueNonce 让投影重新播放动效。
-      replayed = targetIndex === s.currentIndex;
-      s.currentIndex = targetIndex;
+      replayed = targetIndex === next.currentIndex;
+      next.currentIndex = targetIndex;
       advanced = true;
     }
 
     if (advanced) {
-      s.revision += 1;
-      s.cueNonce += 1;
+      next.revision += 1;
+      next.cueNonce += 1;
     }
 
     const verb =
@@ -456,28 +687,27 @@ export class Store extends EventEmitter {
       atEnd,
       replayed,
       fromIndex: previousIndex,
-      currentIndex: s.currentIndex,
-      current: this.currentLine(),
-      revision: s.revision,
-      cueNonce: s.cueNonce,
-      epoch: s.epoch,
-      activeConsole: s.activeConsole,
+      currentIndex: next.currentIndex,
+      current: this.currentLine(next),
+      revision: next.revision,
+      cueNonce: next.cueNonce,
+      epoch: next.epoch,
+      activeConsole: next.activeConsole,
     };
 
-    this.addAudit({
+    const auditEntry = {
       kind: 'command',
       commandId,
       consoleId,
       action,
-      currentIndex: s.currentIndex,
-      revision: s.revision,
-      message: atEnd && !advanced ? `${verb}：已在边界，位置不变（第 ${s.currentIndex + 1} 句）` : `${verb} → 第 ${s.currentIndex + 1} 句`,
-    });
+      currentIndex: next.currentIndex,
+      revision: next.revision,
+      message: atEnd && !advanced
+        ? `${verb}：已在边界，位置不变（第 ${next.currentIndex + 1} 句）`
+        : `${verb} → 第 ${next.currentIndex + 1} 句`,
+    };
 
-    if (advanced) this.#changed();
-    else this.persist();
-
-    return settle(200, body);
+    return this.#finishCommand({ commandId, status: 200, body, nextState: next, auditEntry });
   }
 
   // ---------- 重置（演示 / 测试） ----------
@@ -485,15 +715,30 @@ export class Store extends EventEmitter {
   reset() {
     // revision / cueNonce 必须继续单调递增：长连接的投影页靠 revision 丢弃迟到消息，
     // 若重置把版本号拨回 1，老投影会把重置快照误判为旧消息而拒绝。
-    const nextRevision = this.state.revision + 1;
-    const nextCueNonce = this.state.cueNonce + 1;
-    this.state = freshState();
-    this.state.revision = nextRevision;
-    this.state.cueNonce = nextCueNonce;
+    const next = freshState();
+    next.revision = this.state.revision + 1;
+    next.cueNonce = this.state.cueNonce + 1;
+
+    // 重置会清空 outcomes：同样先落盘（空回执表）成功后再提交。
+    try {
+      this.persistNow({ state: next, outcomes: new Map() });
+    } catch (err) {
+      return {
+        status: 503,
+        body: {
+          ok: false,
+          code: 'PERSIST_FAILED',
+          retryable: true,
+          persisted: false,
+          message: `数据文件写入失败（${err.code || 'WRITE_ERROR'}），重置未生效：${err.message}`,
+        },
+      };
+    }
+
+    this.state = next;
     this.outcomes.clear();
     this.audit = [];
     this.addAudit({ kind: 'reset', message: '系统已重置为内置示例台词，幂等记录已清空' });
-    this.persist();
     this.emit('change', this.publicState());
     return { status: 200, body: { ok: true, ...this.publicState() } };
   }

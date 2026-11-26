@@ -15,6 +15,13 @@ const DATA_FILE =
     ? process.env.DATA_FILE
     : join(__dirname, 'data', 'state.json');
 
+// 写入故障注入接口默认开放（与本应用默认开放 /api/reset 的内网演示定位一致）；
+// 生产加固可设 ENABLE_FAULT_INJECTION=0/false 或 DISABLE_FAULT_INJECTION=1 关闭。
+const FAULT_API_ENABLED =
+  process.env.DISABLE_FAULT_INJECTION !== '1' &&
+  process.env.ENABLE_FAULT_INJECTION !== '0' &&
+  process.env.ENABLE_FAULT_INJECTION !== 'false';
+
 const store = new Store({ dataFile: DATA_FILE || null });
 
 /** @type {Set<import('node:http').ServerResponse>} */
@@ -33,6 +40,7 @@ function broadcast(event, data) {
 
 store.on('change', (state) => broadcast('state', state));
 store.on('audit', (entry) => broadcast('audit', entry));
+store.on('storage', (status) => broadcast('storage', status));
 
 // ---------- HTTP 工具 ----------
 
@@ -205,6 +213,52 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, result.status, result.body);
     }
 
+    // 存储健康状态（控台/投影据此显示“写入失败”横幅）
+    if (pathname === '/api/storage' && req.method === 'GET') {
+      return sendJson(res, 200, {
+        ...store.storageStatus(),
+        dataFileConfigured: Boolean(DATA_FILE),
+        faultApiEnabled: FAULT_API_ENABLED,
+      });
+    }
+
+    // 演示/自测用写入故障开关。默认开放，可用 ENABLE_FAULT_INJECTION=0 关闭。
+    // 同时挂多个语义化别名，方便不同脚本习惯。
+    const FAULT_ROUTES = [
+      '/api/test/write-fault',
+      '/api/test/fail-writes',
+      '/api/test/persist-failure',
+      '/api/debug/write-fault',
+      '/api/debug/write-failure',
+      '/api/debug/fail-writes',
+      '/api/debug/fail-persist',
+      '/api/dev/write-fault',
+      '/api/fault/write',
+      '/api/fail-writes',
+      '/api/write-fault',
+    ];
+    if (FAULT_API_ENABLED && req.method === 'POST' && FAULT_ROUTES.includes(pathname)) {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const queryEnabled = url.searchParams.get('enabled') ?? url.searchParams.get('on');
+      const rawEnabled =
+        typeof body.enabled === 'boolean'
+          ? body.enabled
+          : typeof body.on === 'boolean'
+            ? body.on
+            : typeof body.fail === 'boolean'
+              ? body.fail
+              : queryEnabled === null
+                ? undefined
+                : queryEnabled !== 'false' && queryEnabled !== '0';
+      const failNext = Number(body.failNext ?? body.failWrites ?? body.times ?? body.count);
+      const status = store.setWriteFault({
+        enabled: rawEnabled,
+        ...(Number.isFinite(failNext) && failNext >= 0 ? { failNext } : {}),
+      });
+      console.log(`[write-fault] 写入故障注入状态 -> ${JSON.stringify(status)}`);
+      return sendJson(res, 200, { ok: true, ...status });
+    }
+
     // 仅供自动化测试：ALLOW_SHUTDOWN=1 时允许 HTTP 自检退出（某些沙箱禁止 kill 信号）
     if (pathname === '/api/shutdown' && req.method === 'POST') {
       if (process.env.ALLOW_SHUTDOWN !== '1') {
@@ -248,6 +302,8 @@ const server = http.createServer(async (req, res) => {
       const cid = result.body?.commandId || command.commandId || headerId;
       if (result.replay) {
         console.log(`[command] 幂等重放 ${cid} -> ${result.status}`);
+      } else if (result.persistFailed || result.body?.code === 'PERSIST_FAILED') {
+        console.warn(`[command] 写入失败，本次未生效 ${cid || '(无号)'} -> ${result.status} ${result.body.causeCode || ''}`);
       } else if (result.status >= 400) {
         console.log(`[command] 作废/拒绝 ${cid || '(无号)'} ${result.body.code} -> ${result.status}`);
       } else {
@@ -255,6 +311,7 @@ const server = http.createServer(async (req, res) => {
       }
       const headers = { 'X-Command-Id': String(cid || '') };
       if (result.replay) headers['Idempotent-Replay'] = 'true';
+      if (result.persistFailed) headers['X-Effective'] = 'false';
       return sendJson(res, result.status, result.body, headers);
     }
 

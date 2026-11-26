@@ -7,8 +7,11 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
+    "test": "node scripts/verify.mjs && node scripts/verify-durability.mjs",
     "verify": "node scripts/verify.mjs",
-    "verify:ui": "node scripts/ui-smoke.mjs"
+    "verify:durability": "node scripts/verify-durability.mjs",
+    "verify:ui": "node scripts/ui-smoke.mjs",
+    "verify:ui-durability": "node scripts/ui-durability-smoke.mjs"
   },
   "engines": {
     "node": ">=20"
